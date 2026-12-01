@@ -2,6 +2,14 @@ import 'dotenv/config';
 import { z } from 'zod';
 
 const optionalValue = z.preprocess(value => value === '' ? undefined : value, z.string().min(1).optional());
+const smtpHost = z.preprocess(
+  value => value === '' ? undefined : value,
+  z.string().trim().min(1).default('smtp.gmail.com'),
+);
+const smtpPort = z.preprocess(
+  value => value === '' ? undefined : value,
+  z.coerce.number().int().refine(port => port === 587, 'SMTP_PORT must be 587 for Gmail STARTTLS.').default(587),
+);
 const timeZone = z.string().min(1).default('Asia/Kolkata').refine(value => {
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: value });
@@ -40,10 +48,22 @@ const envSchema = z.object({
   FIELD_ENCRYPTION_KEYRING: encryptionKeyring,
   PORT: z.coerce.number().int().min(1).max(65535).default(3001),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-  RESEND_API_KEY: optionalValue,
-  RESEND_FROM_EMAIL: z.preprocess(value => value === '' ? undefined : value, z.string().email().optional()),
+  SMTP_HOST: smtpHost,
+  SMTP_PORT: smtpPort,
+  SMTP_USER: z.preprocess(value => value === '' ? undefined : value, z.string().email().optional()),
+  SMTP_PASS: optionalValue,
+  SMTP_FROM_EMAIL: z.preprocess(value => value === '' ? undefined : value, z.string().email().optional()),
   APP_BASE_URL: z.preprocess(value => value === '' ? undefined : value, z.string().url().optional()),
   COMPANY_TIME_ZONE: timeZone,
+}).superRefine((config, context) => {
+  const smtpCredentials = [config.SMTP_USER, config.SMTP_PASS, config.SMTP_FROM_EMAIL];
+  if (smtpCredentials.some(Boolean) && smtpCredentials.some(value => !value)) {
+    context.addIssue({
+      code: 'custom',
+      path: ['SMTP_USER'],
+      message: 'Set SMTP_USER, SMTP_PASS, and SMTP_FROM_EMAIL together, or leave all three empty.',
+    });
+  }
 });
 
 export const env = envSchema.parse(process.env);

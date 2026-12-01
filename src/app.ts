@@ -34,6 +34,9 @@ export function buildApp() {
       path.startsWith('/api/auth/')
       || path === '/api/accounts/complete-setup'
       || path === '/api/accounts/onboarding'
+      || path === '/api/accounts/access-link/status'
+      || path === '/api/accounts/reset-password'
+      || path === '/api/health'
     ) return;
     const user = await authenticate(request);
     if (user?.role === 'employee' && !user.onboardingComplete) {
@@ -41,9 +44,14 @@ export function buildApp() {
     }
   });
 
-  app.get('/api/health', async (_request, reply) => {
-    await db.execute(sql`select 1`);
-    return reply.send({ status: 'ok' });
+  app.get('/api/health', async (request, reply) => {
+    try {
+      await db.execute(sql`select 1`);
+      return reply.send({ status: 'ok' });
+    } catch (error) {
+      request.log.error({ err: error }, 'Backend readiness check failed');
+      return reply.code(503).send({ status: 'unavailable' });
+    }
   });
 
   app.register(registerAuthRoutes, { prefix: '/api/auth' });

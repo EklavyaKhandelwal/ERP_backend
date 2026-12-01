@@ -47,6 +47,13 @@ const completeSetupSchema = z.object({
   token: z.string().min(32).max(128),
   password: passwordSchema,
 }).and(onboardingSchema);
+const accessLinkStatusSchema = z.object({
+  token: z.string().min(32).max(128),
+});
+const employeePasswordResetSchema = z.object({
+  token: z.string().min(32).max(128),
+  password: passwordSchema,
+});
 async function getUser(request: FastifyRequest, reply: FastifyReply): Promise<PublicUser | null> {
   const user = await authenticate(request);
   if (!user) {
@@ -139,6 +146,77 @@ async function saveOnboarding(
 }
 
 export async function registerAccountRoutes(app: FastifyInstance): Promise<void> {
+  app.post('/access-link/status', {
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const parsed = accessLinkStatusSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Provide a valid access link.' });
+    }
+
+    const [record] = await db.select({
+      purpose: accountAccessTokens.purpose,
+      expiresAt: accountAccessTokens.expiresAt,
+      consumedAt: accountAccessTokens.consumedAt,
+      employeeId: employees.id,
+      employeeUserId: employees.userId,
+      employeeStatus: employees.status,
+      onboardingComplete: employees.onboardingComplete,
+      linkedUserId: users.id,
+      linkedUserIsActive: users.isActive,
+      linkedUserRole: users.role,
+    })
+      .from(accountAccessTokens)
+      .innerJoin(employees, eq(accountAccessTokens.employeeId, employees.id))
+      .leftJoin(users, eq(employees.userId, users.id))
+      .where(eq(accountAccessTokens.tokenHash, hashToken(parsed.data.token)))
+      .limit(1);
+
+    if (!record || record.employeeStatus === 'Inactive') {
+      return { status: 'unavailable' as const };
+    }
+
+    if (
+      record.purpose === 'setup'
+      && record.onboardingComplete
+      && record.employeeUserId
+      && record.linkedUserId
+      && record.linkedUserIsActive
+      && record.linkedUserRole === 'employee'
+    ) {
+      const currentUser = await authenticate(request);
+      return {
+        status: 'completed' as const,
+        canAccessDashboard: currentUser?.id === record.employeeUserId,
+        hasOtherSession: Boolean(currentUser && currentUser.id !== record.employeeUserId),
+      };
+    }
+
+    const isUsable = record.consumedAt === null && record.expiresAt > new Date();
+    if (
+      isUsable
+      && record.purpose === 'setup'
+      && !record.employeeUserId
+      && !record.onboardingComplete
+    ) {
+      return { status: 'setup' as const };
+    }
+
+    if (
+      isUsable
+      && record.purpose === 'reset'
+      && record.employeeUserId
+      && record.linkedUserId
+      && record.linkedUserIsActive
+      && record.linkedUserRole === 'employee'
+    ) {
+      return { status: 'reset' as const };
+    }
+
+    return { status: 'unavailable' as const };
+  });
+
   app.post('/employees/:employeeId/access-link', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     const admin = await getUser(request, reply);
@@ -188,13 +266,15 @@ export async function registerAccountRoutes(app: FastifyInstance): Promise<void>
       throw error;
     }
 
-    const accessPath = `/account/setup?token=${encodeURIComponent(token)}`;
+    const accessPath = purpose === 'setup'
+      ? `/account/setup?token=${encodeURIComponent(token)}`
+      : `/account/password-reset?source=hr#token=${encodeURIComponent(token)}`;
     const baseUrl = env.APP_BASE_URL?.replace(/\/+$/, '');
-    let emailSent = false;
+    let emailAccepted = false;
     if (isEmployeeAccessEmailConfigured() && baseUrl) {
       try {
         await sendEmployeeAccessEmail(employee.email, `${baseUrl}${accessPath}`, purpose);
-        emailSent = true;
+        emailAccepted = true;
       } catch (error) {
         request.log.error({ err: error, employeeId: employee.id }, 'Employee access email delivery failed');
       }
@@ -205,7 +285,7 @@ export async function registerAccountRoutes(app: FastifyInstance): Promise<void>
       accessPath,
       expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString(),
       email: employee.email,
-      emailSent,
+      emailAccepted,
     });
   });
 
@@ -458,6 +538,7 @@ export async function registerAccountRoutes(app: FastifyInstance): Promise<void>
       const [accessToken] = await tx.update(accountAccessTokens).set({ consumedAt: now })
         .where(and(
           eq(accountAccessTokens.tokenHash, tokenHash),
+          eq(accountAccessTokens.purpose, 'setup'),
           isNull(accountAccessTokens.consumedAt),
           gt(accountAccessTokens.expiresAt, now),
         )).returning();
@@ -466,55 +547,28 @@ export async function registerAccountRoutes(app: FastifyInstance): Promise<void>
       const [employee] = await tx.select().from(employees)
         .where(eq(employees.id, accessToken.employeeId)).limit(1);
       if (!employee || employee.status === 'Inactive') return 'invalid' as const;
-      if (accessToken.purpose === 'setup') {
-        if (employee.userId) return 'invalid' as const;
-        const [existingUser] = await tx.select({ id: users.id })
-          .from(users).where(eq(users.email, employee.email.toLowerCase())).limit(1);
-        if (existingUser) return 'invalid' as const;
-        const [newUser] = await tx.insert(users).values({
-          email: employee.email.toLowerCase(),
-          passwordHash,
-          name: parsed.data.fullName.trim(),
-          role: 'employee',
-          department: employee.department,
-          designation: employee.designation,
-          avatar: employee.avatar,
-        }).returning({ id: users.id });
-        await tx.update(employees).set({ userId: newUser.id, updatedAt: now })
-          .where(eq(employees.id, employee.id));
-        await saveOnboarding(tx, { ...employee, userId: newUser.id }, parsed.data, documents, now);
-        await insertUserNotifications(
-          tx,
-          [accessToken.createdByUserId],
-          `${parsed.data.fullName.trim()} completed account setup.`,
-          'employeeOnboarding',
-        );
-      } else {
-        if (!employee.userId) return 'invalid' as const;
-        const [updatedUser] = await tx.update(users).set({ passwordHash, name: parsed.data.fullName.trim(), updatedAt: now })
-          .where(and(eq(users.id, employee.userId), eq(users.role, 'employee')))
-          .returning({ id: users.id });
-        if (!updatedUser) return 'invalid' as const;
-        await saveOnboarding(tx, employee, parsed.data, documents, now);
-        await tx.update(passwordResetTokens).set({ consumedAt: now })
-          .where(and(
-            eq(passwordResetTokens.userId, updatedUser.id),
-            isNull(passwordResetTokens.consumedAt),
-          ));
-        await tx.update(accountAccessTokens).set({ consumedAt: now })
-          .where(and(
-            eq(accountAccessTokens.employeeId, employee.id),
-            eq(accountAccessTokens.purpose, 'reset'),
-            isNull(accountAccessTokens.consumedAt),
-          ));
-        await tx.delete(sessions).where(eq(sessions.userId, updatedUser.id));
-        await insertUserNotifications(
-          tx,
-          [accessToken.createdByUserId],
-          `${parsed.data.fullName.trim()} completed onboarding and reset their password.`,
-          'employeeOnboarding',
-        );
-      }
+      if (employee.userId) return 'invalid' as const;
+      const [existingUser] = await tx.select({ id: users.id })
+        .from(users).where(eq(users.email, employee.email.toLowerCase())).limit(1);
+      if (existingUser) return 'invalid' as const;
+      const [newUser] = await tx.insert(users).values({
+        email: employee.email.toLowerCase(),
+        passwordHash,
+        name: parsed.data.fullName.trim(),
+        role: 'employee',
+        department: employee.department,
+        designation: employee.designation,
+        avatar: employee.avatar,
+      }).returning({ id: users.id });
+      await tx.update(employees).set({ userId: newUser.id, updatedAt: now })
+        .where(eq(employees.id, employee.id));
+      await saveOnboarding(tx, { ...employee, userId: newUser.id }, parsed.data, documents, now);
+      await insertUserNotifications(
+        tx,
+        [accessToken.createdByUserId],
+        `${parsed.data.fullName.trim()} completed account setup.`,
+        'employeeOnboarding',
+      );
       return 'completed' as const;
     });
 
@@ -522,7 +576,65 @@ export async function registerAccountRoutes(app: FastifyInstance): Promise<void>
       return reply.code(400).send({ error: 'This access link is invalid, expired, or already used. Ask an administrator for a new link.' });
     }
     return {
-      message: 'Your password, profile, and documents are saved. Sign in with your work email to continue.',
+      message: 'Your account, profile, and documents are saved. Sign in with your work email to continue.',
     };
+  });
+
+  app.post('/reset-password', {
+    config: { rateLimit: { max: 8, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const parsed = employeePasswordResetSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Provide a valid password-reset link and a password of at least 12 characters.' });
+    }
+
+    const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+    const tokenHash = hashToken(parsed.data.token);
+    const now = new Date();
+    const result = await db.transaction(async tx => {
+      const [accessToken] = await tx.update(accountAccessTokens).set({ consumedAt: now })
+        .where(and(
+          eq(accountAccessTokens.tokenHash, tokenHash),
+          eq(accountAccessTokens.purpose, 'reset'),
+          isNull(accountAccessTokens.consumedAt),
+          gt(accountAccessTokens.expiresAt, now),
+        )).returning({ employeeId: accountAccessTokens.employeeId });
+      if (!accessToken) return false;
+
+      const [employee] = await tx.select({
+        id: employees.id,
+        userId: employees.userId,
+        status: employees.status,
+      }).from(employees).where(eq(employees.id, accessToken.employeeId)).limit(1);
+      if (!employee || employee.status === 'Inactive' || !employee.userId) return false;
+
+      const [updatedUser] = await tx.update(users).set({ passwordHash, updatedAt: now })
+        .where(and(
+          eq(users.id, employee.userId),
+          eq(users.role, 'employee'),
+          eq(users.isActive, true),
+        )).returning({ id: users.id });
+      if (!updatedUser) return false;
+
+      await tx.update(accountAccessTokens).set({ consumedAt: now })
+        .where(and(
+          eq(accountAccessTokens.employeeId, employee.id),
+          eq(accountAccessTokens.purpose, 'reset'),
+          isNull(accountAccessTokens.consumedAt),
+        ));
+      await tx.update(passwordResetTokens).set({ consumedAt: now })
+        .where(and(
+          eq(passwordResetTokens.userId, updatedUser.id),
+          isNull(passwordResetTokens.consumedAt),
+        ));
+      await tx.delete(sessions).where(eq(sessions.userId, updatedUser.id));
+      return true;
+    });
+
+    if (!result) {
+      return reply.code(400).send({ error: 'This password-reset link is invalid, expired, or already used. Ask HR for a new link.' });
+    }
+    return reply.send({ message: 'Password reset successfully. Sign in with your new password.' });
   });
 }
